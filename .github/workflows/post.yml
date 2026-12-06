@@ -1,0 +1,48 @@
+name: Post to Instagram
+
+on:
+  schedule:
+    # Every day at 19:07 JST (10:07 UTC). Edit to change the posting time.
+    - cron: "7 10 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check = token only / dry-run = prepare without posting / post = post now"
+        type: choice
+        options: [check, dry-run, post]
+        default: check
+
+concurrency:
+  group: instagram-post
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Run poster
+        env:
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_USER_ID: "17841432732534664"   # @inoue_sho_pc
+          MODE: ${{ github.event.inputs.mode || 'post' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          case "$MODE" in
+            check)   python post.py --check ;;
+            dry-run) python post.py --dry-run ;;
+            *)       python post.py ;;
+          esac
