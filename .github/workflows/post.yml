@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "check = token only / dry-run = prepare without posting / post = post now"
+        description: "check = token/queue only / dry-run = preview next post / selftest = sample renders / post = post now"
         type: choice
-        options: [check, dry-run, post]
+        options: [check, dry-run, selftest, post]
         default: check
 
 concurrency:
@@ -22,7 +22,7 @@ permissions:
 jobs:
   post:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
 
@@ -30,6 +30,11 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+
+      - name: Install fonts and ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-noto-cjk ffmpeg > /dev/null
 
       - run: pip install -r requirements.txt
 
@@ -42,7 +47,16 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           case "$MODE" in
-            check)   python post.py --check ;;
-            dry-run) python post.py --dry-run ;;
-            *)       python post.py ;;
+            check)    python post.py --check ;;
+            dry-run)  python post.py --dry-run ;;
+            selftest) python post.py --selftest ;;
+            *)        python post.py ;;
           esac
+
+      - name: Upload preview
+        if: ${{ github.event.inputs.mode == 'dry-run' || github.event.inputs.mode == 'selftest' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: preview
+          path: preview/
+          if-no-files-found: ignore
