@@ -32,13 +32,16 @@ NO_START = set("、。，．・：；？！ー）」』】〉》〕ゃゅょっ�
 
 
 def font(weight: str, size: int) -> ImageFont.FreeTypeFont:
-    name = {"black": "NotoSansCJK-Black.ttc", "bold": "NotoSansCJK-Bold.ttc",
-            "medium": "NotoSansCJK-Medium.ttc"}[weight]
-    for d in FONT_DIRS:
-        p = Path(d) / name
-        if p.exists():
-            return ImageFont.truetype(str(p), size, index=0)  # index 0 = JP
-    raise FileNotFoundError(f"Japanese font {name} not found (install fonts-noto-cjk)")
+    # Ubuntu's fonts-noto-cjk ships only Regular/Bold; Black/Medium come with
+    # fonts-noto-cjk-extra. Fall back to the nearest weight that exists.
+    names = {"black": ["Black", "Bold"], "bold": ["Bold", "Black"],
+             "medium": ["Medium", "Regular", "Bold"]}[weight]
+    for n in names:
+        for d in FONT_DIRS:
+            p = Path(d) / f"NotoSansCJK-{n}.ttc"
+            if p.exists():
+                return ImageFont.truetype(str(p), size, index=0)  # index 0 = JP
+    raise FileNotFoundError("Japanese font Noto Sans CJK not found (install fonts-noto-cjk)")
 
 
 # Break after these (particles / punctuation) so lines end at natural phrase boundaries
