@@ -1,62 +1,38 @@
-# Instagram 自動投稿
+# Instagram 自動投稿（@inoue_sho_pc）
 
-GitHub Actions で毎日 19:07（日本時間）に、`queue/` の先頭の投稿を Instagram に公開します。
-費用はかかりません（Instagram API・GitHub Actions ともに無料枠内）。
+毎日 19:07（日本時間）に、`queue/` に入れた投稿を 1 件ずつ Instagram に公開します。
+写真・動画は教室のデザインに加工し、写真がない日はタイトルから文字だけの画像を作ります。
 
-## 投稿の追加方法
+**いちばん簡単な使い方：** Claude Code でこのリポジトリを開き、「今週の投稿を作って」と頼む。
+ネタ出しから投稿の準備まで Claude が行います（手順は [CLAUDE.md](CLAUDE.md)）。
 
-`queue/` にファイルを入れるだけです。**ファイル名の順番**に 1 日 1 件ずつ投稿されます。
-
-**1 枚の写真**
-
-```
-queue/001-sunset.jpg
-queue/001-sunset.txt   ← キャプション（なくても可）
-```
-
-**複数枚（カルーセル、2〜10 枚）**
+## 投稿 1 件 = queue の中のフォルダ 1 つ
 
 ```
-queue/002-trip/1.jpg
-queue/002-trip/2.jpg
-queue/002-trip/caption.txt
+queue/20261214-xmas-card/
+    caption.txt   キャプション（必須）
+    post.json     画像に入れる文字など（例：{"title": "パソコンで作る\n飛び出すクリスマスカード", "label": "教室の作品紹介"}）
+    photo.jpg     写真（任意・複数でカルーセル）
+    clip.mov      動画（任意・あればリール）
 ```
 
-- JPEG / PNG / WebP / HEIC（iPhone の写真）が使えます。自動で JPEG に変換されます。
-- 縦長すぎ・横長すぎの画像は、白い余白を足して Instagram の比率（4:5〜1.91:1）に収めます。
-- キャプションは 2,200 文字・ハッシュタグ 30 個まで。
-- 投稿が済んだものは `posted/` に移り、投稿 URL が `posted/<名前>.json` に記録されます。
-
-GitHub の画面（Add file → Upload files）からでも、スマホの GitHub アプリからでも追加できます。
-
-## 注意
-
-- **このリポジトリは公開（Public）にしておく必要があります。** Instagram が画像を取りに来るためです。
-  キューに入れた画像とキャプションは、投稿前から誰でも見られる状態になります。
-- 投稿に失敗すると、GitHub から登録メールに通知が届きます。
+- フォルダ名の先頭の日付（20261214）になったら投稿されます
+- 写真・動画がなければ、`title` から文字だけの画像を作ります
+- 投稿が済んだフォルダは `posted/` に移ります
 
 ## 手動で動かす
 
-Actions タブ → **Post to Instagram** → Run workflow で、モードを選べます。
+Actions → **Post to Instagram** → Run workflow
 
 | モード | 動作 |
 | --- | --- |
-| check | トークンが有効か、投稿の上限をどれだけ使ったかを確認（何も投稿しない） |
-| dry-run | 次の投稿の画像変換とキャプションを確認（何も投稿しない） |
+| check | トークンと投稿待ちの確認（投稿しない） |
+| dry-run | 次の投稿の仕上がりを作って確認（投稿しない。Artifacts の preview からダウンロード） |
+| selftest | デザインのサンプルを作る |
 | post | 今すぐ次の 1 件を投稿 |
 
-## 投稿時刻を変える
+## 注意
 
-`.github/workflows/post.yml` の `cron` を編集します（時刻は UTC。日本時間 − 9 時間）。
-例：朝 8 時に投稿 → `"3 23 * * *"`。1 日 2 回なら行を 2 つ書きます。
-
-## 仕組み
-
-| 項目 | 内容 |
-| --- | --- |
-| API | Instagram API（graph.facebook.com v26.0、Meta アプリ「Autopost Keaton」） |
-| 投稿先 | @inoue_sho_pc（ID 17841432732534664） |
-| Secret | `IG_ACCESS_TOKEN`：ビジネス設定のシステムユーザーで発行した無期限トークン |
-| 維持 | `Keep schedule active` が毎月 1 回コミットし、GitHub がスケジュールを止めないようにします |
-
-トークンを作り直したときは、Settings → Secrets and variables → Actions で `IG_ACCESS_TOKEN` を更新してください。
+- このリポジトリは公開（Public）です。投稿待ちの写真とキャプションも誰でも見られます
+- 投稿に失敗すると GitHub から登録メールに通知が届きます
+- 詳しい仕組み・設定値は [CLAUDE.md](CLAUDE.md) にまとめています
