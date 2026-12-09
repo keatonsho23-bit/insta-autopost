@@ -73,7 +73,12 @@ def api(method: str, path: str, token: str, **params) -> dict:
     except ValueError:
         data = {"raw": r.text[:500]}
     if r.status_code >= 400 or "error" in data:
-        fail(f"API error on {method} /{path}: {json.dumps(data.get('error', data), ensure_ascii=False)}")
+        err = data.get("error", data)
+        if isinstance(err, dict) and err.get("error_subcode") == 5258005:
+            fail("Meta が API アクセスを止めています（API access blocked）。"
+                 "developers.facebook.com を開き、表示される本人確認（アカウントの認証）を済ませてください。"
+                 "トークンの作り直しは不要です。")
+        fail(f"API error on {method} /{path}: {json.dumps(err, ensure_ascii=False)}")
     return data
 
 
