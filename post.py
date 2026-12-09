@@ -1,61 +1,56 @@
 #!/usr/bin/env python3
-"""Instagram auto-poster.
+"""Instagram auto-poster for @inoue_sho_pc.
 
-Posts the next item from queue/ to an Instagram professional account.
+Each post is a folder in queue/ (see CLAUDE.md for the full spec):
 
-Auth: set IG_ACCESS_TOKEN. With IG_USER_ID also set, the token is treated as a
-system user token and calls go to graph.facebook.com; without it, as an
-Instagram Login user token on graph.instagram.com.
+  queue/20261214-xmas-card/
+      caption.txt      Instagram caption (required)
+      post.json        optional: {"title", "label", "blur_top", "focus_y",
+                                  "trim": [start, end], "mute", "share_to_feed"}
+      photo.jpg ...    0+ photos  -> photo post / carousel (first page gets the title)
+      clip.mov         or 1 video -> Reel
+                       no media   -> text card made from "title"
 
-Queue format (processed in file-name order, one item per run):
-  queue/001-sunset.jpg  + queue/001-sunset.txt      -> single image post
-  queue/002-trip/1.jpg, 2.jpg, ... + caption.txt   -> carousel post (2-10 images)
-
-Images may be JPEG, PNG, WebP or HEIC. They are converted to JPEG, fitted to
-Instagram's allowed aspect ratio (4:5 to 1.91:1) by padding, committed to
-media/ and served to Instagram from raw.githubusercontent.com (the repo must be
-public for Instagram to fetch them).
+Folders are taken in name order. A name starting with YYYYMMDD is not posted
+before that date (Japan time). One post per run.
 
 Modes:
-  python post.py --check     verify the token and show the publishing quota
-  python post.py --dry-run   prepare the next item locally, post nothing
-  python post.py             post the next item (used by the scheduled workflow)
+  python post.py --check      verify token, show quota and what is due next
+  python post.py --dry-run    render the next due post into preview/ (posts nothing)
+  python post.py --selftest   render sample text/photo/video into preview/selftest
+  python post.py              post the next due item (scheduled workflow)
+
+Auth: IG_ACCESS_TOKEN (system user token) + IG_USER_ID -> graph.facebook.com.
 """
 from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
-from PIL import Image, ImageOps
 
-try:  # iPhone photos
-    from pillow_heif import register_heif_opener
+import render
+import video
 
-    register_heif_opener()
-except ImportError:  # pragma: no cover
-    pass
-
-API = "https://graph.instagram.com/v26.0"
+API_VERSION = "v26.0"
+API = f"https://graph.facebook.com/{API_VERSION}"
+RUPLOAD = f"https://rupload.facebook.com/ig-api-upload/{API_VERSION}"
 ROOT = Path(__file__).resolve().parent
-QUEUE = ROOT / "queue"
-POSTED = ROOT / "posted"
-MEDIA = ROOT / "media"
+QUEUE, POSTED, MEDIA, PREVIEW = (ROOT / d for d in ("queue", "posted", "media", "preview"))
+JST = timezone(timedelta(hours=9))
 
 IMG_EXT = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
-MIN_RATIO, MAX_RATIO = 4 / 5, 1.91
-MAX_WIDTH = 1440
-MAX_CAPTION = 2200
-MAX_HASHTAGS = 30
-MAX_CAROUSEL = 10
+VID_EXT = {".mov", ".mp4", ".m4v"}
+MAX_CAPTION, MAX_HASHTAGS, MAX_CAROUSEL = 2200, 30, 10
+DEFAULT_LABEL = "スマホの小ワザ"
 
 
 def fail(msg: str) -> None:
@@ -63,12 +58,14 @@ def fail(msg: str) -> None:
     sys.exit(1)
 
 
+# ---------------------------------------------------------------- API
+
 def api(method: str, path: str, token: str, **params) -> dict:
     """Call the Graph API. Never prints the token or the request URL."""
     params["access_token"] = token
     kwargs = {"params": params} if method == "GET" else {"data": params}
     try:
-        r = requests.request(method, f"{API}/{path}", timeout=60, **kwargs)
+        r = requests.request(method, f"{API}/{path}", timeout=120, **kwargs)
     except requests.RequestException as e:
         fail(f"Network error on {method} /{path}: {type(e).__name__}")
     try:
@@ -80,62 +77,133 @@ def api(method: str, path: str, token: str, **params) -> dict:
     return data
 
 
+def wait_ready(token: str, cid: str, timeout: int = 180, every: int = 5) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        s = api("GET", cid, token, fields="status_code,status")
+        code = s.get("status_code")
+        if code == "FINISHED":
+            return
+        if code in ("ERROR", "EXPIRED"):
+            fail(f"Media container {cid} failed: {json.dumps(s, ensure_ascii=False)}")
+        time.sleep(every)
+    fail(f"Media container {cid} was not ready after {timeout // 60} minutes.")
+
+
+def publish_images(token: str, ig_id: str, urls: list[str], caption: str) -> str:
+    if len(urls) == 1:
+        cid = api("POST", f"{ig_id}/media", token, image_url=urls[0], caption=caption)["id"]
+    else:
+        children = []
+        for u in urls:
+            child = api("POST", f"{ig_id}/media", token, image_url=u, is_carousel_item="true")["id"]
+            wait_ready(token, child)
+            children.append(child)
+        cid = api("POST", f"{ig_id}/media", token, media_type="CAROUSEL",
+                  children=",".join(children), caption=caption)["id"]
+    wait_ready(token, cid)
+    return api("POST", f"{ig_id}/media_publish", token, creation_id=cid)["id"]
+
+
+def publish_reel(token: str, ig_id: str, path: Path, caption: str, share_to_feed: bool) -> str:
+    """Resumable upload: the file goes straight to Meta, no public URL needed."""
+    cid = api("POST", f"{ig_id}/media", token, media_type="REELS", upload_type="resumable",
+              caption=caption, share_to_feed="true" if share_to_feed else "false")["id"]
+    size = path.stat().st_size
+    with path.open("rb") as fh:
+        r = requests.post(f"{RUPLOAD}/{cid}", data=fh, timeout=600, headers={
+            "Authorization": f"OAuth {token}", "offset": "0", "file_size": str(size)})
+    if r.status_code >= 400 or not r.json().get("success"):
+        fail(f"Video upload failed ({r.status_code}): {r.text[:300]}")
+    wait_ready(token, cid, timeout=900, every=20)
+    return api("POST", f"{ig_id}/media_publish", token, creation_id=cid)["id"]
+
+
 # ---------------------------------------------------------------- queue
 
-def read_caption(path: Path) -> str:
-    return path.read_text(encoding="utf-8").strip() if path.exists() else ""
+def due_date(name: str):
+    m = re.match(r"(\d{4})(\d{2})(\d{2})", name)
+    if not m:
+        return None
+    try:
+        return datetime(int(m[1]), int(m[2]), int(m[3]), tzinfo=JST).date()
+    except ValueError:
+        return None
 
 
-def next_item():
-    """Return (slug, source paths to move, image paths, caption) or None."""
+def next_item(today=None) -> Path | None:
+    today = today or datetime.now(JST).date()
     if not QUEUE.exists():
         return None
     for p in sorted(QUEUE.iterdir()):
-        if p.name.startswith("."):
-            continue
-        if p.is_dir():
-            imgs = sorted(f for f in p.iterdir() if f.suffix.lower() in IMG_EXT)
-            if imgs:
-                return p.name, [p], imgs, read_caption(p / "caption.txt")
-        elif p.suffix.lower() in IMG_EXT:
-            txt = p.with_suffix(".txt")
-            sources = [p] + ([txt] if txt.exists() else [])
-            return p.stem, sources, [p], read_caption(txt)
+        if p.is_dir() and not p.name.startswith("."):
+            d = due_date(p.name)
+            if d is None or d <= today:
+                return p
     return None
 
 
-def validate(caption: str, imgs: list[Path]) -> None:
+def load_post(folder: Path) -> dict:
+    cap = folder / "caption.txt"
+    if not cap.exists():
+        fail(f"{folder.name}: caption.txt is missing.")
+    caption = cap.read_text(encoding="utf-8").strip()
+    meta = {}
+    if (folder / "post.json").exists():
+        try:
+            meta = json.loads((folder / "post.json").read_text(encoding="utf-8"))
+        except json.JSONDecodeError as e:
+            fail(f"{folder.name}/post.json is not valid JSON: {e}")
+    files = sorted(f for f in folder.iterdir() if f.is_file())
+    post = {
+        "slug": folder.name,
+        "caption": caption,
+        "title": meta.get("title", ""),
+        "label": meta.get("label", DEFAULT_LABEL),
+        "blur_top": bool(meta.get("blur_top", False)),
+        "focus_y": float(meta.get("focus_y", 0.45)),
+        "trim": meta.get("trim"),
+        "mute": bool(meta.get("mute", False)),
+        "share_to_feed": bool(meta.get("share_to_feed", True)),
+        "images": [f for f in files if f.suffix.lower() in IMG_EXT],
+        "videos": [f for f in files if f.suffix.lower() in VID_EXT],
+    }
     if len(caption) > MAX_CAPTION:
         fail(f"Caption is {len(caption)} characters (max {MAX_CAPTION}).")
-    tags = re.findall(r"#\w+", caption)
-    if len(tags) > MAX_HASHTAGS:
-        fail(f"Caption has {len(tags)} hashtags (max {MAX_HASHTAGS}).")
-    if len(imgs) > MAX_CAROUSEL:
-        fail(f"Carousel has {len(imgs)} images (max {MAX_CAROUSEL}).")
+    if len(re.findall(r"#\w+", caption)) > MAX_HASHTAGS:
+        fail(f"Caption has more than {MAX_HASHTAGS} hashtags.")
+    if len(post["videos"]) > 1:
+        fail(f"{folder.name}: put only one video in a post folder.")
+    if post["videos"] and post["images"]:
+        fail(f"{folder.name}: a Reel folder must not also contain photos.")
+    if len(post["images"]) > MAX_CAROUSEL:
+        fail(f"{folder.name}: {len(post['images'])} photos (max {MAX_CAROUSEL}).")
+    if not post["images"] and not post["videos"] and not post["title"]:
+        fail(f"{folder.name}: no photo/video, so post.json needs a \"title\" for the text card.")
+    post["kind"] = "reel" if post["videos"] else ("photo" if post["images"] else "text")
+    return post
 
 
-# ---------------------------------------------------------------- images
-
-def to_jpeg(src: Path, dst: Path) -> Path:
-    with Image.open(src) as im:
-        im = ImageOps.exif_transpose(im).convert("RGB")
-    w, h = im.size
-    ratio = w / h
-    if ratio < MIN_RATIO:  # too tall -> pad left/right
-        new_w = math.ceil(h * MIN_RATIO)
-        canvas = Image.new("RGB", (new_w, h), "white")
-        canvas.paste(im, ((new_w - w) // 2, 0))
-        im = canvas
-    elif ratio > MAX_RATIO:  # too wide -> pad top/bottom
-        new_h = math.ceil(w / MAX_RATIO)
-        canvas = Image.new("RGB", (w, new_h), "white")
-        canvas.paste(im, (0, (new_h - h) // 2))
-        im = canvas
-    if im.width > MAX_WIDTH:
-        im = im.resize((MAX_WIDTH, round(im.height * MAX_WIDTH / im.width)), Image.LANCZOS)
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    im.save(dst, "JPEG", quality=90, optimize=True)
-    return dst
+def build(post: dict, out: Path) -> list[Path]:
+    """Render the post's media into `out`. Returns the files to publish."""
+    out.mkdir(parents=True, exist_ok=True)
+    if post["kind"] == "reel":
+        return [video.make_reel(post["videos"][0], out / "reel.mp4", post["title"], post["label"],
+                                post["blur_top"], post["trim"], post["mute"])]
+    if post["kind"] == "text":
+        p = out / "01.jpg"
+        render.text_card(post["title"], post["label"]).save(p, quality=92)
+        return [p]
+    pages = []
+    for i, src in enumerate(post["images"], 1):
+        if i == 1 and post["title"]:
+            im = render.photo_card(src, post["title"], post["label"], post["blur_top"], post["focus_y"])
+        else:
+            im = render.photo_plain(src, post["focus_y"])
+        p = out / f"{i:02d}.jpg"
+        im.save(p, quality=92)
+        pages.append(p)
+    return pages
 
 
 # ---------------------------------------------------------------- git
@@ -145,7 +213,9 @@ def git(*args: str) -> str:
 
 
 def commit_and_push(message: str, *paths: str) -> str:
-    git("add", "-A", "--", *paths)
+    paths = [p for p in paths if (ROOT / p).exists() or git("ls-files", "--", p)]
+    if paths:
+        git("add", "-A", "--", *paths)
     if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=ROOT).returncode != 0:
         git("commit", "-m", message)
         git("pull", "--rebase", "--quiet")
@@ -161,106 +231,98 @@ def wait_public(url: str) -> None:
     fail(f"Image is not publicly reachable: {url} (is the repository public?)")
 
 
-# ---------------------------------------------------------------- publishing
+# ---------------------------------------------------------------- modes
 
-def wait_ready(token: str, cid: str) -> None:
-    for _ in range(36):
-        s = api("GET", cid, token, fields="status_code,status")
-        code = s.get("status_code")
-        if code == "FINISHED":
-            return
-        if code in ("ERROR", "EXPIRED"):
-            fail(f"Media container {cid} failed: {json.dumps(s, ensure_ascii=False)}")
-        time.sleep(5)
-    fail(f"Media container {cid} was not ready after 3 minutes.")
+def selftest() -> None:
+    from PIL import Image, ImageDraw
+    out = PREVIEW / "selftest"
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    render.text_card("LINEの通知が\n来ないときに\n確認する3つの設定").save(out / "text.jpg", quality=90)
+    ph = Image.new("RGB", (1500, 2000), (180, 140, 100))
+    ImageDraw.Draw(ph).rounded_rectangle((500, 500, 1000, 1500), 60, fill=(30, 30, 40))
+    render.photo_card(ph, "写真をすぐ探せる\n「アルバム検索」", "教室の作品紹介", blur_top=True).save(out / "photo.jpg", quality=90)
+    clip = out / "src.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30",
+                    "-f", "lavfi", "-i", "sine=frequency=440", "-t", "4", "-shortest", str(clip)], check=True)
+    reel = video.make_reel(clip, out / "reel.mp4", "パソコンで作る\n飛び出すクリスマスカード", "教室の作品紹介", True)
+    video.poster_frame(reel, out / "reel_frame.jpg")
+    clip.unlink()
+    print("Selftest OK:", ", ".join(sorted(p.name for p in out.iterdir())))
 
-
-def publish(token: str, ig_id: str, urls: list[str], caption: str) -> str:
-    if len(urls) == 1:
-        cid = api("POST", f"{ig_id}/media", token, image_url=urls[0], caption=caption)["id"]
-    else:
-        children = []
-        for u in urls:
-            child = api("POST", f"{ig_id}/media", token, image_url=u, is_carousel_item="true")["id"]
-            wait_ready(token, child)
-            children.append(child)
-        cid = api("POST", f"{ig_id}/media", token, media_type="CAROUSEL",
-                  children=",".join(children), caption=caption)["id"]
-    wait_ready(token, cid)
-    return api("POST", f"{ig_id}/media_publish", token, creation_id=cid)["id"]
-
-
-# ---------------------------------------------------------------- main
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = ap.add_mutually_exclusive_group()
-    mode.add_argument("--check", action="store_true", help="verify token and quota only")
-    mode.add_argument("--dry-run", action="store_true", help="prepare the next item but do not post")
+    mode.add_argument("--check", action="store_true")
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
 
-    token = os.environ.get("IG_ACCESS_TOKEN", "").strip()
-    if not token:
-        fail("IG_ACCESS_TOKEN is not set.")
+    if args.selftest:
+        selftest()
+        return
 
-    global API
+    item = next_item()
+    if args.dry_run:
+        if not item:
+            print("Nothing is due. Queue:", [p.name for p in sorted(QUEUE.glob("*/"))])
+            return
+        post = load_post(item)
+        files = build(post, PREVIEW / post["slug"])
+        if post["kind"] == "reel":
+            video.poster_frame(files[0], PREVIEW / post["slug"] / "reel_frame.jpg")
+        print(f"Dry run: {post['slug']} ({post['kind']}) -> {[f.name for f in files]}")
+        print("Caption:\n" + post["caption"])
+        return
+
+    token = os.environ.get("IG_ACCESS_TOKEN", "").strip()
     ig_id = os.environ.get("IG_USER_ID", "").strip()
-    if ig_id:  # system user token (Facebook Login for Business) -> graph.facebook.com
-        API = "https://graph.facebook.com/v26.0"
-        username = api("GET", ig_id, token, fields="username").get("username")
-    else:  # Instagram user token (Instagram Login) -> graph.instagram.com
-        me = api("GET", "me", token, fields="user_id,username")
-        ig_id, username = me["user_id"], me.get("username")
+    if not token or not ig_id:
+        fail("IG_ACCESS_TOKEN and IG_USER_ID must be set.")
+    username = api("GET", ig_id, token, fields="username").get("username")
     print(f"Account: @{username} (id {ig_id})")
 
     if args.check:
         q = api("GET", f"{ig_id}/content_publishing_limit", token, fields="quota_usage,config")
         print("Publishing quota:", json.dumps(q.get("data", q), ensure_ascii=False))
-        item = next_item()
-        print("Next in queue:", item[0] if item else "(queue is empty)")
+        waiting = [p.name for p in sorted(QUEUE.iterdir()) if p.is_dir()] if QUEUE.exists() else []
+        print("Next due:", item.name if item else "(nothing due today)")
+        print("In queue:", waiting or "(empty)")
         return
 
-    item = next_item()
     if not item:
-        print("Queue is empty. Nothing to post.")
+        print("Nothing is due today.")
         return
-    slug, sources, imgs, caption = item
-    validate(caption, imgs)
-    print(f"Next item: {slug} ({len(imgs)} image{'s' if len(imgs) > 1 else ''})")
-    print("Caption:\n" + (caption or "(no caption)"))
+    post = load_post(item)
+    print(f"Posting {post['slug']} ({post['kind']})")
+    out = MEDIA / post["slug"]
+    files = build(post, out)
 
-    out_dir = MEDIA / slug
-    jpgs = [to_jpeg(src, out_dir / f"{i:02d}.jpg") for i, src in enumerate(imgs, 1)]
-    for j in jpgs:
-        with Image.open(j) as im:
-            print(f"  prepared {j.relative_to(ROOT)} {im.width}x{im.height}")
+    if post["kind"] == "reel":
+        media_id = publish_reel(token, ig_id, files[0], post["caption"], post["share_to_feed"])
+        shutil.rmtree(out)  # the reel went straight to Meta; don't store the render in git
+    else:
+        repo = os.environ.get("GITHUB_REPOSITORY") or fail("GITHUB_REPOSITORY is not set.")
+        sha = commit_and_push(f"Prepare media for {post['slug']}", str(out.relative_to(ROOT)))
+        urls = [f"https://raw.githubusercontent.com/{repo}/{sha}/{f.relative_to(ROOT).as_posix()}" for f in files]
+        for u in urls:
+            wait_public(u)
+        media_id = publish_images(token, ig_id, urls, post["caption"])
 
-    if args.dry_run:
-        shutil.rmtree(out_dir)
-        print("Dry run: nothing was posted.")
-        return
-
-    repo = os.environ.get("GITHUB_REPOSITORY")
-    if not repo:
-        fail("GITHUB_REPOSITORY is not set (run this from GitHub Actions).")
-    sha = commit_and_push(f"Prepare media for {slug}", str(out_dir.relative_to(ROOT)))
-    urls = [f"https://raw.githubusercontent.com/{repo}/{sha}/{j.relative_to(ROOT).as_posix()}" for j in jpgs]
-    for u in urls:
-        wait_public(u)
-
-    media_id = publish(token, ig_id, urls, caption)
     permalink = api("GET", media_id, token, fields="permalink").get("permalink", "")
     print(f"Published: {permalink or media_id}")
-
     POSTED.mkdir(exist_ok=True)
-    for s in sources:
-        shutil.move(str(s), str(POSTED / s.name))
-    (POSTED / f"{slug}.json").write_text(json.dumps({
-        "media_id": media_id,
-        "permalink": permalink,
-        "posted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    dest = POSTED / post["slug"]
+    shutil.move(str(item), str(dest))
+    for v in post["videos"]:  # originals are large; Instagram has the reel now
+        (dest / v.name).unlink(missing_ok=True)
+    (dest / "result.json").write_text(json.dumps({
+        "kind": post["kind"], "media_id": media_id, "permalink": permalink,
+        "posted_at": datetime.now(JST).isoformat(timespec="seconds"),
     }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    commit_and_push(f"Posted {slug}", "queue", "posted")
+    commit_and_push(f"Posted {post['slug']}", "queue", "posted", "media")
 
 
 if __name__ == "__main__":
