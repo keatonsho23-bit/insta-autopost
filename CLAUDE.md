@@ -124,3 +124,5 @@ queue/20261214-xmas-card/
 - API 経由では Instagram の音楽（BGM）は付けられない
 - 投稿後のフォルダは `posted/<slug>/` に移り、`result.json` に投稿 URL が残る（元動画は削除）
 - 失敗すると GitHub から登録メールに通知が届く。トークン失効時はシステムユーザーで再発行し Secret を更新
+- エラー `API access blocked`（subcode 5258005）は、Meta が開発者アカウントの本人確認を求めて **アプリ全体を止めている** 状態。
+  ユーザーに developers.facebook.com を開いて「アカウントを認証」を済ませてもらう（トークンはそのまま使える）。2026-12-07 に一度発生
