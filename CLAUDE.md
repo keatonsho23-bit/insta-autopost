@@ -18,7 +18,9 @@
 4. **プレビュー**：可能ならローカルで `python post.py --dry-run` を実行（要 ffmpeg・Noto CJK フォント）。
    できない場合は push 後に Actions の **Post to Instagram → Run workflow → dry-run** を実行し、
    成果物（Artifacts の `preview`）で仕上がりを確認してもらう。
-5. **commit & push**：ユーザーが内容に OK したら `main` に push。あとは毎日自動で投稿される。
+5. **commit & push**：ユーザーが内容に OK したら push。投稿は `main` の `queue/` だけが対象。
+   クラウドセッションで別ブランチに push した場合は、PR を作って `main` にマージするところまで案内する（マージしないと投稿されない）。
+   あとは毎日自動で投稿される。
 
 > 投稿内容はユーザーの確認なしに push しない。push したものは指定日に自動で公開される。
 
