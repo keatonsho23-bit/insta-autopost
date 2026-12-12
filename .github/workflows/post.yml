@@ -2,8 +2,8 @@ name: Post to Instagram
 
 on:
   schedule:
-    # Every day at 19:07 JST (10:07 UTC). Edit to change the posting time.
-    - cron: "7 10 * * *"
+    # Every day at 07:02 JST (22:02 UTC the day before). Edit to change the posting time.
+    - cron: "2 22 * * *"
   workflow_dispatch:
     inputs:
       mode:
