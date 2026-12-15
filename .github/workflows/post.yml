@@ -2,8 +2,10 @@ name: Post to Instagram
 
 on:
   schedule:
-    # Every day at 07:02 JST (22:02 UTC the day before). Edit to change the posting time.
-    - cron: "2 22 * * *"
+    # 07:02 JST (22:02 UTC the day before), then hourly backups until 12:02 JST.
+    # GitHub often starts scheduled runs hours late or skips them; a backup run
+    # does nothing once today's post is out (only one due folder per day).
+    - cron: "2 22,23,0,1,2,3 * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -25,6 +27,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: main   # latest main, not the commit at trigger time, so a late backup run sees what was already posted
 
       - uses: actions/setup-python@v6
         with:

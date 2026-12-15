@@ -142,6 +142,8 @@ def next_item(today=None) -> Path | None:
         return None
     for p in sorted(QUEUE.iterdir()):
         if p.is_dir() and not p.name.startswith("."):
+            if (POSTED / p.name).exists():  # already posted by an earlier run
+                continue
             d = due_date(p.name)
             if d is None or d <= today:
                 return p
