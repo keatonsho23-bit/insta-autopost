@@ -6,7 +6,8 @@ Each post is a folder in queue/ (see CLAUDE.md for the full spec):
   queue/20261214-xmas-card/
       caption.txt      Instagram caption (required)
       post.json        optional: {"title", "label", "blur_top", "focus_y",
-                                  "trim": [start, end], "mute", "share_to_feed"}
+                                  "trim": [start, end], "mute", "share_to_feed",
+                                  "cover_sec": Reel cover frame in seconds (default 1.0)}
       photo.jpg ...    0+ photos  -> photo post / carousel (first page gets the title)
       clip.mov         or 1 video -> Reel
                        no media   -> text card made from "title"
@@ -110,10 +111,12 @@ def publish_images(token: str, ig_id: str, urls: list[str], caption: str) -> str
     return api("POST", f"{ig_id}/media_publish", token, creation_id=cid)["id"]
 
 
-def publish_reel(token: str, ig_id: str, path: Path, caption: str, share_to_feed: bool) -> str:
+def publish_reel(token: str, ig_id: str, path: Path, caption: str, share_to_feed: bool,
+                 cover_sec: float = 1.0) -> str:
     """Resumable upload: the file goes straight to Meta, no public URL needed."""
     cid = api("POST", f"{ig_id}/media", token, media_type="REELS", upload_type="resumable",
-              caption=caption, share_to_feed="true" if share_to_feed else "false")["id"]
+              caption=caption, share_to_feed="true" if share_to_feed else "false",
+              thumb_offset=str(int(cover_sec * 1000)))["id"]  # cover frame; frame 0 is often a black fade-in
     size = path.stat().st_size
     with path.open("rb") as fh:
         r = requests.post(f"{RUPLOAD}/{cid}", data=fh, timeout=600, headers={
@@ -172,6 +175,7 @@ def load_post(folder: Path) -> dict:
         "trim": meta.get("trim"),
         "mute": bool(meta.get("mute", False)),
         "share_to_feed": bool(meta.get("share_to_feed", True)),
+        "cover_sec": float(meta.get("cover_sec", 1.0)),
         "images": [f for f in files if f.suffix.lower() in IMG_EXT],
         "videos": [f for f in files if f.suffix.lower() in VID_EXT],
     }
@@ -308,7 +312,7 @@ def main() -> None:
     files = build(post, out)
 
     if post["kind"] == "reel":
-        media_id = publish_reel(token, ig_id, files[0], post["caption"], post["share_to_feed"])
+        media_id = publish_reel(token, ig_id, files[0], post["caption"], post["share_to_feed"], post["cover_sec"])
         shutil.rmtree(out)  # the reel went straight to Meta; don't store the render in git
     else:
         repo = os.environ.get("GITHUB_REPOSITORY") or fail("GITHUB_REPOSITORY is not set.")
